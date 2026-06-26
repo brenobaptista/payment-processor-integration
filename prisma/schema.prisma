@@ -1,0 +1,97 @@
+// Prisma schema for the payment integration service.
+// SQLite is used as the default datastore; the schema is provider-agnostic
+// enough to move to Postgres for production (see README, "production-readiness").
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+/// A local payment record. Status is the source of truth for the lifecycle.
+model Payment {
+  id                 String           @id @default(cuid())
+  merchantId         String
+  amount             Int              // minor units (e.g. cents)
+  currency           String           // ISO 4217, e.g. "USD"
+  reference          String           // merchant order reference
+  status             String           // PaymentStatus union (see src/payments/payment-status.ts)
+  processorName      String
+  processorPaymentId String?          // set after the processor create call returns
+  refundedAmount     Int              @default(0) // running total of *completed* refunds
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  refunds            Refund[]
+  events             ProcessorEvent[]
+
+  // Webhooks look payments up by processor payment id. Composite uniqueness so
+  // two different processors can never collide on an id. SQLite allows multiple
+  // NULLs under a unique constraint, so `created` payments (null id) coexist.
+  @@unique([processorName, processorPaymentId])
+  @@index([merchantId])   // listing
+  @@index([reference])    // optional webhook fallback lookup
+}
+
+/// A single refund request against a payment. One refund may be in-flight
+/// (status=pending) at a time per payment; payment.status is the source of
+/// truth for the lifecycle, this table records each refund attempt.
+model Refund {
+  id                String   @id @default(cuid())
+  paymentId         String
+  amount            Int
+  status            String   // "pending" | "completed" | "failed"
+  processorRefundId String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  payment           Payment  @relation(fields: [paymentId], references: [id])
+
+  @@index([paymentId, status])
+}
+
+/// Every incoming processor webhook event is stored exactly once. `eventId`
+/// uniqueness (per processor) is the dedup mechanism. `applied=false` events
+/// were received but did not mutate payment state (unknown type, illegal
+/// transition, payment not found); `invalidReason` explains why.
+model ProcessorEvent {
+  id                 String   @id @default(cuid())
+  eventId            String   // processor-provided event id
+  processorName      String
+  processorPaymentId String?
+  eventType          String   // e.g. AUTHORISATION, CAPTURE, REFUND
+  success            Boolean
+  reference          String?
+  applied            Boolean  @default(false)
+  invalidReason      String?
+  rawPayload         String   // JSON-stringified event payload (SQLite has no Json type)
+  paymentId          String?
+  createdAt          DateTime @default(now())
+
+  payment            Payment? @relation(fields: [paymentId], references: [id])
+
+  @@unique([processorName, eventId])
+  @@index([processorPaymentId])
+}
+
+/// Idempotency for create and refund requests. Keyed uniquely by
+/// (merchantId, idempotencyKey). `status` is "in_progress" while the processor
+/// call is in flight, "completed" once a terminal local result exists
+/// (authorized, failed or refund in-flight). A replay of a completed record
+/// returns the live payment; a replay of an in_progress record yields 409.
+model IdempotencyRecord {
+  id             String   @id @default(cuid())
+  merchantId     String
+  idempotencyKey String
+  kind           String   // "payment_create" | "refund"
+  status         String   // "in_progress" | "completed"
+  paymentId      String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([merchantId, idempotencyKey])
+  @@index([paymentId])
+}
